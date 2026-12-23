@@ -1,203 +1,134 @@
-"""
-Phase III: Trust-Region Bayesian Optimization.
-
-A local Bayesian optimization loop with:
-
-  * Scalarized utility  f(C; α) = α · P̂(C) − (1 − α) · M̂(C)     (Eq. 8)
-  * Ordinal embedding   ψ(C) = [s_q, s_r, q_cov, r_cov]           (Eq. 9)
-  * GP surrogate        Matérn-5/2 kernel + white noise
-  * Acquisition         Expected Improvement                        (Eq. 10)
-  * Search space        union of atomic-edit neighborhoods around
-                        all Phase II Pareto points
-  * Stopping            max EI < ε_ei                               (Eq. 13)
-"""
+"""Bayesian proposals. All selected points go through the same evaluation path."""
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from dataclasses import dataclass
+from math import erf, pi, sqrt
 
 import numpy as np
-from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import ConstantKernel, Matern, WhiteKernel
 
-from autoqra.core.config import ConfigEncoding
-from autoqra.core.importance import Importance
-from autoqra.core.memory import MemoryModel
-from autoqra.search.neighbors import generate_k_nearest_atomic_neighbors
-from autoqra.search.operators import repair_to_budget
+from .neighbors import atomic_distance, neighborhood
+
+
+def _distance(x, y):
+    return np.sqrt(np.maximum((x * x).sum(1)[:, None] + (y * y).sum(1)[None, :] - 2 * x @ y.T, 0))
+
+
+def _matern(d, length):
+    z = sqrt(5) * d / length
+    return (1 + z + z * z / 3) * np.exp(-z)
+
+
+def expected_improvement(x, y, pool):
+    """Matérn-5/2 GP, zero prior mean after centering. Compare length scales by LML."""
+    scale = float(np.std(y)) or 1.0
+    standardized = (y - y.mean()) / scale
+    d, cross = _distance(x, x), _distance(x, pool)
+    best = None
+    for length in (0.5, 1.0, 2.0, 4.0, 8.0):
+        cov = _matern(d, length) + 1e-5 * np.eye(len(y))
+        chol = np.linalg.cholesky(cov)
+        z = np.linalg.solve(chol, standardized)
+        nll = 0.5 * z @ z + np.log(np.diag(chol)).sum()
+        if best is None or nll < best[0]:
+            best = nll, length, chol, z
+    _, length, chol, z = best
+    v = np.linalg.solve(chol, _matern(cross, length))
+    gain = (v.T @ z) * scale + y.mean() - y.max()
+    std = np.sqrt(np.maximum(1 - (v * v).sum(axis=0), 0)) * scale
+    ratio = gain / np.maximum(std, 1e-15)
+    cdf = np.array([0.5 * (1 + erf(u / sqrt(2))) for u in ratio])
+    ei = gain * cdf + std * np.exp(-0.5 * ratio**2) / sqrt(2 * pi)
+    if not np.isfinite(ei).all():
+        raise FloatingPointError("nonfinite expected improvement")
+    return np.maximum(ei, 0)
+
+
+@dataclass
+class Region:
+    center: tuple
+    radius: int = 1
 
 
 class PhaseIIIBO:
-    """Trust-region Bayesian optimization warm-started from the Pareto front.
-
-    Parameters
-    ----------
-    enc : ConfigEncoding
-        Ordinal encoding for (Q, R).
-    importance : Importance
-        Sensitivity profiles; used inside the GP feature map.
-    mem_model : MemoryModel
-        Memory accountant used by ``repair_to_budget``.
-    budget_bytes : float
-        Hard memory budget.
-    I_q, I_r : np.ndarray
-        Per-layer sensitivity signals (passed into ``repair_to_budget``).
-    k_neighbors : int
-        Neighbors per Pareto point in the trust-region construction.
-    epsilon_ei : float
-        Convergence threshold on max Expected Improvement.
-    max_iterations : int
-        Maximum BO iterations.
-    """
-
-    def __init__(
-        self,
-        enc: ConfigEncoding,
-        importance: Importance,
-        mem_model: MemoryModel,
-        budget_bytes: float,
-        I_q: np.ndarray,
-        I_r: np.ndarray,
-        k_neighbors: int = 5,
-        epsilon_ei: float = 1e-4,
-        max_iterations: int = 3,
-    ) -> None:
-        self.enc = enc
-        self.I = importance.score
-        self.mem = mem_model
-        self.budget_bytes = budget_bytes
-        self.I_q = I_q
-        self.I_r = I_r
-        self.k_neighbors = k_neighbors
-        self.epsilon_ei = epsilon_ei
-        self.max_iterations = max_iterations
-
-        kernel = (
-            ConstantKernel(1.0, (1e-2, 1e2))
-            * Matern(length_scale=1.0, nu=2.5)
-            + WhiteKernel(1e-3)
-        )
-        self.gp = GaussianProcessRegressor(
-            kernel=kernel, normalize_y=True, random_state=0
-        )
-        self.X_train: List[np.ndarray] = []
-        self.y_train: List[float] = []
-        self.best_y: float = -float("inf")
-
-        # Filled in by ``fit``.
-        self.perf_norm: Tuple[float, float] = (0.0, 1.0)
-        self.mem_norm: Tuple[float, float] = (0.0, 1.0)
-        self.alpha: float = 0.5
-
-    # ------------------------------------------------------------------
-    # Encoding and scalarization
-    # ------------------------------------------------------------------
-    def encode(self, q, r) -> np.ndarray:
-        """Ordinal embedding ψ(C) (Eq. 9)."""
-        qn = np.array([self.enc.s_q(x) for x in q], dtype=np.float64)
-        rn = np.array([self.enc.s_r(x) for x in r], dtype=np.float64)
-        q_cov = float(np.dot(self.I, qn) / len(qn))
-        r_cov = float(np.dot(self.I, rn) / len(rn))
-        return np.concatenate([qn, rn, [q_cov, r_cov]], axis=0)
-
-    def scalarize(
-        self,
-        perf: float,
-        mem: float,
-        alpha: float,
-        perf_norm: Tuple[float, float],
-        mem_norm: Tuple[float, float],
-    ) -> float:
-        """Scalarized utility f(C; α) (Eq. 8)."""
-        p_norm = (perf - perf_norm[0]) / max(perf_norm[1] - perf_norm[0], 1e-8)
-        m_norm = (mem - mem_norm[0]) / max(mem_norm[1] - mem_norm[0], 1e-8)
-        return alpha * p_norm - (1 - alpha) * m_norm
-
-    # ------------------------------------------------------------------
-    # Fitting and proposing
-    # ------------------------------------------------------------------
-    def fit(self, pareto: List[dict], alpha: float) -> None:
-        """Warm-start the GP from the Phase II Pareto front."""
-        perfs = np.array([p["phigh"] for p in pareto], dtype=np.float64)
-        mems = np.array([p["mem"] for p in pareto], dtype=np.float64)
-        self.perf_norm = (float(np.min(perfs)), float(np.max(perfs)))
-        self.mem_norm = (float(np.min(mems)), float(np.max(mems)))
+    def __init__(self, evolution, alpha=0.6):
+        if not 0 <= alpha <= 1:
+            raise ValueError("alpha must be between zero and one")
+        self.evo = evolution
         self.alpha = alpha
+        self.enc = evolution.enc
+        self.observed = evolution.archive
 
-        for p in pareto:
-            x = self.encode(p["q"], p["r"])
-            y = self.scalarize(
-                p["phigh"], p["mem"], alpha, self.perf_norm, self.mem_norm
-            )
-            self.X_train.append(x)
-            self.y_train.append(y)
-            if y > self.best_y:
-                self.best_y = y
+    def utilities(self):
+        def unit(a):
+            span = np.ptp(a)
+            return (a - a.min()) / span if span else np.zeros_like(a)
 
-        if self.X_train:
-            self.gp.fit(np.vstack(self.X_train), np.array(self.y_train))
+        perf = np.array([r[self.evo.metric] for r in self.observed.values()])
+        mem = np.array([r["mem"] for r in self.observed.values()])
+        y = self.alpha * unit(perf) - (1 - self.alpha) * unit(mem)
+        return dict(zip(self.observed, map(float, y)))
 
-    def expected_improvement(
-        self, mu: np.ndarray, sigma: np.ndarray
-    ) -> np.ndarray:
-        """Expected Improvement acquisition (Eq. 10)."""
-        from scipy.stats import norm
-
-        ei = np.zeros_like(mu)
-        mask = sigma > 1e-8
-        if not np.any(mask):
-            return ei
-        z = np.zeros_like(mu)
-        z[mask] = (mu[mask] - self.best_y) / sigma[mask]
-        ei[mask] = sigma[mask] * (
-            z[mask] * norm.cdf(z[mask]) + norm.pdf(z[mask])
+    def order(self, keys):
+        u = self.utilities()
+        return sorted(
+            keys,
+            key=lambda k: (-u[k], self.observed[k]["mem"], -self.observed[k][self.evo.metric], k),
         )
-        return ei
 
-    def propose_multi_start(
-        self,
-        pareto_points: List[Tuple[List[int], List[int]]],
-        k_neighbors: int = 5,
-    ):
-        """Select next candidate from the union of all Pareto trust regions."""
-        neighbors = set()
-        for q_p, r_p in pareto_points:
-            for q, r in generate_k_nearest_atomic_neighbors(
-                q_p, r_p, self.enc, k=k_neighbors
-            ):
-                q_rep, r_rep = repair_to_budget(
-                    q, r, self.enc, self.I_q, self.I_r, self.mem,
-                    self.budget_bytes,
+    def _regions(self, count):
+        selected = []
+        for key in self.order(next(self.evo.fronts())):
+            if all(atomic_distance(*key, *r.center, self.enc) >= 2 for r in selected):
+                selected.append(Region(key))
+            if len(selected) >= count:
+                break
+        return selected
+
+    def run(self, iterations=1, regions=3, epsilon_ei=1e-6):
+        if iterations < 0 or regions < 1 or epsilon_ei < 0 or not np.isfinite(epsilon_ei):
+            raise ValueError("invalid refinement settings")
+        starts = self._regions(regions)
+        history = []
+        for i in range(iterations):
+            pool = {}
+            for j, region in enumerate(starts):
+                for raw in neighborhood(region.center, self.enc, region.radius, self.evo.space.rng):
+                    candidate = self.evo.space.repair(*raw)
+                    if candidate not in self.observed:
+                        pool.setdefault(candidate, j)
+            if not pool:
+                break
+            x = np.array([self.enc.ordinal(*key) for key in self.observed], dtype=float)
+            queries = np.array([self.enc.ordinal(*key) for key in pool], dtype=float)
+            avg, std = x.mean(0), x.std(0)
+            std[std < 1e-8] = 1.0
+            y = np.array(list(self.utilities().values()))
+            ei = expected_improvement((x - avg) / std, y, (queries - avg) / std)
+            pick = int(ei.argmax())
+            if ei[pick] < epsilon_ei:
+                break
+            key = list(pool)[pick]
+            region = starts[pool[key]]
+            measured = self.evo.assess(key, "refinement")
+            improved = self.order([region.center, key])[0] == key
+            history.append(
+                dict(
+                    iteration=i + 1,
+                    expected_improvement=float(ei[pick]),
+                    pool_size=len(pool),
+                    region=pool[key],
+                    radius=region.radius,
+                    improved=improved,
+                    **measured,
                 )
-                if self.mem.total_memory_bytes(q_rep, r_rep) <= self.budget_bytes:
-                    neighbors.add((tuple(q_rep), tuple(r_rep)))
-            neighbors.add((tuple(q_p), tuple(r_p)))
-
-        omega = [(list(q), list(r)) for q, r in neighbors]
-        if not omega:
-            q, r = pareto_points[0]
-            return q, r, 0.0, 0
-
-        X = np.vstack([self.encode(q, r) for q, r in omega])
-        mu, sigma = self.gp.predict(X, return_std=True)
-        ei = self.expected_improvement(mu, sigma)
-        idx = int(np.argmax(ei))
-        return omega[idx][0], omega[idx][1], float(ei[idx]), len(omega)
-
-    def update(
-        self, q: List[int], r: List[int], perf: float, mem: float
-    ) -> bool:
-        """Fold a new observation into the GP; return True if it improved."""
-        x = self.encode(q, r)
-        y = self.scalarize(perf, mem, self.alpha, self.perf_norm, self.mem_norm)
-        improved = y > self.best_y
-        if improved:
-            self.best_y = y
-        self.X_train.append(x)
-        self.y_train.append(y)
-        self.gp.fit(np.vstack(self.X_train), np.array(self.y_train))
-        return improved
-
-    def has_converged(self, max_ei: float) -> bool:
-        """Convergence criterion (Eq. 13): max EI < ε_ei."""
-        return max_ei < self.epsilon_ei
+            )
+            if improved:
+                region.center = key
+                region.radius = min(4, region.radius + 1)
+            else:
+                region.radius = max(1, region.radius - 1)
+        best = self.order(self.observed)[0]
+        return dict(
+            **self.observed[best], alpha=self.alpha, utility=self.utilities()[best]
+        ), history

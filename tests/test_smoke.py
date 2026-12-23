@@ -1,18 +1,16 @@
 """Smoke tests for the public API of autoqra."""
 
 import json
-import tempfile
-from pathlib import Path
 
 import numpy as np
 
 from autoqra import (
+    AutoQRA,
     AutoQRAConfig,
     ConfigEncoding,
     Importance,
     MemoryModel,
     ProxyEvaluator,
-    AutoQRA,
 )
 from autoqra.core.pareto import (
     crowding_distance,
@@ -142,17 +140,23 @@ def test_autoqra_end_to_end_proxy(tmp_path):
     imp_json.write_text(json.dumps(payload))
 
     cfg = AutoQRAConfig(
-        num_layers=nl, Q=[2, 4, 8], R=[4, 8, 16],
-        seed=42, budget_bytes=1e8,
+        num_layers=nl,
+        Q=[2, 4, 8],
+        R=[4, 8, 16],
+        seed=42,
+        budget_bytes=1e8,
     )
     out = tmp_path / "out"
     runner = AutoQRA(cfg, importance_json=str(imp_json))
     result = runner.run(
         outdir=out,
-        phase2_kwargs=dict(
-            pop_size=6, generations=2, promote_k=2, gamma=1.5,
-            lf_eval_mode="proxy",
-        ),
+        phase2_kwargs={
+            "pop_size": 6,
+            "generations": 2,
+            "promote_k": 2,
+            "gamma": 1.5,
+            "lf_eval_mode": "proxy",
+        },
         phase3_alpha=0.6,
     )
     assert (out / "phase2_pareto.json").exists()

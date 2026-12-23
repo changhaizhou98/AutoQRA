@@ -1,85 +1,112 @@
-"""Per-layer / per-module LoRA rank pattern builder."""
+"""Run short LoRA updates on frozen, quantized projections."""
 
 from __future__ import annotations
 
-from collections import Counter
-from typing import List
+import math
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
 
-from peft import LoraConfig
+import torch
+import torch.nn.functional as F
+from torch import nn
 
-from autoqra.training.quantize import TARGET_MODULES
-
-
-def _module_key(layer_idx: int, module: str) -> str:
-    container = (
-        "self_attn"
-        if module in {"q_proj", "k_proj", "v_proj", "o_proj"}
-        else "mlp"
-    )
-    return f"model.layers.{layer_idx}.{container}.{module}"
+from ..evaluation.likelihood import training_loss
 
 
-def build_lora_config(r_array: List[int]) -> LoraConfig:
-    """Construct a :class:`peft.LoraConfig` with per-layer/per-module ranks.
+class Adapted(nn.Module):
+    def __init__(self, weight, bias, rank, seed, scale):
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.register_buffer("bias", bias)
+        self.scale = scale
+        out_dim, in_dim = weight.shape
+        # Reset the private stream per projection so changing an earlier rank
+        # cannot change an unrelated projection's initialization.
+        gen = torch.Generator(device=weight.device).manual_seed(seed)
+        self.A = nn.Parameter(torch.empty(rank, in_dim, device=weight.device, dtype=torch.float32))
+        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5), generator=gen)
+        self.B = nn.Parameter(torch.zeros(out_dim, rank, device=weight.device, dtype=torch.float32))
 
-    Convention on ``r_array`` length:
-      * one entry per layer     → all modules in a layer share the rank.
-      * one entry per module    → 7 entries per layer (Q, K, V, O, up,
-        gate, down), giving a per-module rank.
+    def forward(self, x):
+        base = F.linear(x, self.weight, self.bias)
+        update = F.linear(F.linear(x.float(), self.A), self.B)
+        return base + (self.scale * update).to(base.dtype)
 
-    The base rank is the most frequent value in ``r_array``; deviations
-    from the base are recorded in ``rank_pattern`` / ``alpha_pattern``
-    (alpha is always 2 × rank).
-    """
-    if not r_array or len(set(r_array)) <= 1:
-        avg_rank = int(sum(r_array) / len(r_array)) if r_array else 16
-        return LoraConfig(
-            r=avg_rank,
-            lora_alpha=avg_rank * 2,
-            target_modules=TARGET_MODULES,
-            lora_dropout=0.05,
-            bias="none",
-            task_type="CAUSAL_LM",
-        )
 
-    num_modules = len(TARGET_MODULES)
-    base_rank = Counter(r_array).most_common(1)[0][0]
-    rank_pattern: dict = {}
-    alpha_pattern: dict = {}
+@dataclass
+class Checkpoint:
+    steps: int
+    adapters: list[torch.Tensor]
+    optimizer: dict | None
+    losses: list[float]
 
-    if len(r_array) % num_modules == 0 and len(r_array) > 100:
-        num_layers = len(r_array) // num_modules
-        for layer_idx in range(num_layers):
-            for m_idx, module in enumerate(TARGET_MODULES):
-                rank = r_array[layer_idx * num_modules + m_idx]
-                if rank != base_rank:
-                    key = _module_key(layer_idx, module)
-                    rank_pattern[key] = rank
-                    alpha_pattern[key] = rank * 2
-    else:
-        for layer_idx, layer_rank in enumerate(r_array):
-            if layer_rank != base_rank:
-                for module in TARGET_MODULES:
-                    key = _module_key(layer_idx, module)
-                    rank_pattern[key] = layer_rank
-                    alpha_pattern[key] = layer_rank * 2
+    def fingerprint(self):
+        digest = sha256()
+        for x in self.adapters:
+            digest.update(str(tuple(x.shape)).encode())
+            digest.update(x.contiguous().numpy().tobytes())
+        return digest.hexdigest()
 
-    if rank_pattern:
-        return LoraConfig(
-            r=base_rank,
-            lora_alpha=base_rank * 2,
-            target_modules=TARGET_MODULES,
-            rank_pattern=rank_pattern,
-            alpha_pattern=alpha_pattern,
-            lora_dropout=0.05,
-            bias="none",
-            task_type="CAUSAL_LM",
-        )
-    return LoraConfig(
-        r=base_rank,
-        lora_alpha=base_rank * 2,
-        target_modules=TARGET_MODULES,
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM",
-    )
+
+def _on_cpu(x):
+    if isinstance(x, torch.Tensor):
+        return x.detach().to("cpu", copy=True)
+    if isinstance(x, dict):
+        return {k: _on_cpu(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_on_cpu(v) for v in x]
+    return x
+
+
+@contextmanager
+def activate(targets, weights, q, r, seed, scale, state=None):
+    params = []
+    try:
+        for i, target in enumerate(targets):
+            layer = target.layer
+            module = Adapted(
+                weights.get(target, q[layer]), target.linear.bias, r[layer], seed + i, scale
+            )
+            target.install(module)
+            params.extend([module.A, module.B])
+        if state is not None:
+            with torch.no_grad():
+                for parameter, value in zip(params, state.adapters, strict=True):
+                    parameter.copy_(value)
+        yield params
+    finally:
+        for target in targets:
+            target.install(target.linear)
+
+
+def fit(model, params, examples, steps, lr, previous, final):
+    """A promotion restores the exact parameters, Adam moments and example cursor."""
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    start = 0
+    losses = []
+    if previous is not None:
+        if previous.optimizer is None or previous.steps >= steps:
+            raise ValueError("expected a resumable checkpoint below the requested step")
+        optimizer.load_state_dict(previous.optimizer)
+        losses = list(previous.losses)
+        start = previous.steps
+    # The frozen backbone stays in eval mode. Adapters have no dropout.
+    model.eval()
+    for step in range(start, steps):
+        optimizer.zero_grad(set_to_none=True)
+        loss = training_loss(model, examples[step % len(examples)])
+        if not torch.isfinite(loss):
+            raise FloatingPointError("nonfinite training loss")
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+        if step == 0 and float(norm) == 0:
+            raise RuntimeError("zero adapter gradient at the first update")
+        optimizer.step()
+        losses.append(float(loss.detach()))
+    values = _on_cpu(params)
+    if not all(torch.isfinite(v).all() for v in values):
+        raise FloatingPointError("nonfinite trained adapter")
+    if not any(torch.count_nonzero(v) for v in values[1::2]):
+        raise RuntimeError("no adapter update")
+    return Checkpoint(steps, values, None if final else _on_cpu(optimizer.state_dict()), losses)

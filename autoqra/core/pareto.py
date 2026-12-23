@@ -8,19 +8,17 @@ the Pareto front extraction used to warm-start Phase III.
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
-
 
 def non_dominated_sort_constrained(
-    points: List[Tuple[float, float]],
-    feasible: List[bool],
-) -> List[List[int]]:
+    points: list[tuple[float, float]],
+    feasible: list[bool],
+) -> list[list[int]]:
     """Constrained NSGA-II fast non-dominated sorting for 2D minimization.
 
     Domination rules (Deb et al., 2002):
       1. A feasible solution always dominates an infeasible one.
       2. Among feasible solutions: standard Pareto dominance applies.
-      3. Among infeasible solutions: lower constraint violation preferred.
+      3. With matching feasibility labels the same Pareto rule applies.
 
     Parameters
     ----------
@@ -35,9 +33,11 @@ def non_dominated_sort_constrained(
         List of Pareto fronts, each front being a list of indices.
     """
     n = len(points)
-    S: List[List[int]] = [[] for _ in range(n)]
+    if len(feasible) != n:
+        raise ValueError("one feasibility flag per point is required")
+    S: list[list[int]] = [[] for _ in range(n)]
     n_dom = [0] * n
-    fronts: List[List[int]] = [[]]
+    fronts: list[list[int]] = [[]]
 
     def dominates(p: int, q: int) -> bool:
         p_feasible, q_feasible = feasible[p], feasible[q]
@@ -45,12 +45,8 @@ def non_dominated_sort_constrained(
             return True
         if not p_feasible and q_feasible:
             return False
-        better_or_eq = (
-            points[p][0] <= points[q][0] and points[p][1] <= points[q][1]
-        )
-        strictly_better = (
-            points[p][0] < points[q][0] or points[p][1] < points[q][1]
-        )
+        better_or_eq = points[p][0] <= points[q][0] and points[p][1] <= points[q][1]
+        strictly_better = points[p][0] < points[q][0] or points[p][1] < points[q][1]
         return better_or_eq and strictly_better
 
     for p in range(n):
@@ -66,7 +62,7 @@ def non_dominated_sort_constrained(
 
     i = 0
     while fronts[i]:
-        next_front: List[int] = []
+        next_front: list[int] = []
         for p in fronts[i]:
             for q in S[p]:
                 n_dom[q] -= 1
@@ -79,15 +75,13 @@ def non_dominated_sort_constrained(
 
 
 def non_dominated_sort(
-    points: List[Tuple[float, float]],
-) -> List[List[int]]:
+    points: list[tuple[float, float]],
+) -> list[list[int]]:
     """Unconstrained NSGA-II sorting (all candidates treated as feasible)."""
     return non_dominated_sort_constrained(points, [True] * len(points))
 
 
-def crowding_distance(
-    points: List[Tuple[float, float]], indices: List[int]
-) -> Dict[int, float]:
+def crowding_distance(points: list[tuple[float, float]], indices: list[int]) -> dict[int, float]:
     """Crowding distance assignment for 2D minimization.
 
     Boundary points receive infinite distance to preserve diversity at the
@@ -114,27 +108,13 @@ def crowding_distance(
 
 
 def hypervolume_2d(
-    pareto_points: List[Tuple[float, float]],
-    ref: Tuple[float, float],
+    pareto_points: list[tuple[float, float]],
+    ref: tuple[float, float],
 ) -> float:
-    """Hypervolume indicator for 2D minimization against a reference point.
-
-    Requires the input to be a non-dominated set in the 2D objective space.
-    The reference point should dominate (in the minimization sense) the
-    worst point of the front.
-    """
-    if not pareto_points:
-        return 0.0
-
-    pts = sorted(pareto_points, key=lambda x: x[0])
-    hv = 0.0
-    prev_x = ref[0]
-    prev_y = ref[1]
-    for x, y in reversed(pts):
-        width = max(0.0, prev_x - x)
-        height = max(0.0, prev_y - y)
-        if width > 0 and height > 0:
-            hv += width * height
-        prev_x = x
-        prev_y = min(prev_y, y)
-    return hv
+    """Area of the union of rectangles between points and a worse reference."""
+    area, last_y = 0.0, ref[1]
+    for x, y in sorted(pareto_points):
+        if x < ref[0] and y < last_y:
+            area += (ref[0] - x) * (last_y - y)
+            last_y = y
+    return area

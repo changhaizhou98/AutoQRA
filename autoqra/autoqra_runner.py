@@ -1,158 +1,177 @@
-"""
-Top-level orchestrator that wires Phases I → II → III together.
-
-Phase I is implicit (warm-start inside ``PhaseIIEvolution`` — driven by
-the ``Importance`` object loaded from the sensitivity JSON).
-
-Phase II runs the evolutionary search to approximate the Pareto front.
-
-Phase III (optional) refines a single operating point on the front using
-trust-region Bayesian optimization with a user-specified preference
-weight ``α`` between performance and memory.
-"""
+"""Run one isolated search. A failed evaluation never yields a selected result."""
 
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, Optional, Union
 
-import numpy as np
+from .core.config import PRESETS
+from .core.importance import Importance
+from .evaluation.real_task import RealTaskEvaluator, load_backbone
+from .search.neighbors import freeze
+from .search.phase2_evolution import PhaseIIEvolution
+from .search.phase3_bo import PhaseIIIBO
+from .training.data import local_inputs, public_inputs
 
-from autoqra.core.config import AutoQRAConfig, ConfigEncoding
-from autoqra.core.importance import Importance
-from autoqra.core.memory import MemoryModel
-from autoqra.evaluation.proxy import ProxyEvaluator
-from autoqra.search.phase2_evolution import PhaseIIEvolution
-from autoqra.search.phase3_bo import PhaseIIIBO
+
+def _new_run(outdir):
+    root = Path(outdir)
+    root.mkdir(parents=True, exist_ok=True)
+    if any(root.iterdir()):
+        raise FileExistsError(f"choose an empty output directory instead of {root}")
+    # Exclusive claim prevents two searches from writing the same directory.
+    with (root / "running").open("x") as handle:
+        handle.write(str(os.getpid()))
+    return root
+
+
+def _save(root, name, obj):
+    content = json.dumps(obj, indent=2, allow_nan=False) + "\n"
+    tmp = root / (name + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(root / name)
+
+
+def make_evaluator(cfg, options):
+    options = dict(options or {})
+    preset = options.pop("preset", "qwen2.5-0.5b")
+    if preset not in PRESETS:
+        raise ValueError(f"unknown model preset {preset}")
+    offline = options.pop("offline", False)
+    paths = [options.pop(k, None) for k in ("train_file", "validation_file", "test_file")]
+    dataset = options.pop("dataset", "mmlu")
+    sizes = [options.pop(k, None) for k in ("train_size", "validation_size", "test_size")]
+    if any(paths):
+        if not all(paths) or any(v is not None for v in sizes) or dataset != "mmlu":
+            raise ValueError("provide three JSONL files without public dataset options")
+        data = local_inputs(*paths)
+    else:
+        data = public_inputs(dataset, *(4 if n is None else n for n in sizes), offline=offline)
+    model, tokenizer = load_backbone(
+        preset,
+        options.pop("model_path", None) or cfg.base_model_id,
+        options.pop("revision", None),
+        options.pop("device", "auto"),
+        offline,
+    )
+    return RealTaskEvaluator(cfg, model, tokenizer, data, **options)
 
 
 class AutoQRA:
-    """End-to-end AutoQRA runner."""
+    """The historical phase2/phase3 option names refer to evolution and refinement."""
 
     def __init__(
         self,
-        cfg: AutoQRAConfig,
-        importance_json: Union[str, Path],
-        real_eval_params: Optional[Dict] = None,
-        lowbit_value: Optional[int] = None,
-        max_lowbit_fraction: float = 1.0,
-        target_avg_bits: Optional[float] = None,
-    ) -> None:
+        cfg,
+        importance_json=None,
+        real_eval_params=None,
+        *,
+        max_lowbit_fraction=1.0,
+        target_avg_bits=None,
+    ):
         self.cfg = cfg
-        self.imp = Importance.from_json(importance_json, num_layers=cfg.num_layers)
-        self.enc = ConfigEncoding(cfg.Q, cfg.R)
-        self.mem = MemoryModel(cfg)
+        self.importance_json = importance_json
         self.real_eval_params = real_eval_params
-        self.lowbit_value = lowbit_value
         self.max_lowbit_fraction = max_lowbit_fraction
         self.target_avg_bits = target_avg_bits
 
     def run(
         self,
-        outdir: Path,
-        phase2_kwargs: Dict,
-        phase3_alpha: Optional[float] = None,
-    ) -> Dict:
-        """Execute Phases II and III, persisting intermediate artifacts."""
-        outdir = Path(outdir)
-        outdir.mkdir(parents=True, exist_ok=True)
-
-        # -------- Phase II -------------------------------------------
-        evo = PhaseIIEvolution(
-            self.cfg,
-            self.imp,
-            real_eval_params=self.real_eval_params,
-            lowbit_value=self.lowbit_value,
-            max_lowbit_fraction=self.max_lowbit_fraction,
-            target_avg_bits=self.target_avg_bits,
-        )
-        result_p2 = evo.run(
-            **phase2_kwargs, real_eval_params=self.real_eval_params
-        )
-        pareto = result_p2["pareto"]
-
-        with open(outdir / "phase2_pareto.json", "w") as f:
-            json.dump(
-                {
-                    "pareto": pareto,
-                    "hv_hist": result_p2["hv_hist"],
-                    "config": result_p2["config"],
+        outdir,
+        phase2_kwargs=None,
+        phase3_alpha=None,
+        *,
+        iterations=1,
+        regions=3,
+        epsilon_ei=1e-6,
+        evaluator=None,
+        allocation=None,
+    ):
+        args = dict(phase2_kwargs or {})
+        mode = args.pop("lf_eval_mode", "real_task" if evaluator is not None else "proxy")
+        if mode not in ("proxy", "real_task") or (mode == "proxy" and evaluator is not None):
+            raise ValueError("expected an explicit proxy or real_task run")
+        if allocation is not None and mode != "real_task":
+            raise ValueError("evaluating a fixed allocation requires real_task")
+        if phase3_alpha is not None and not 0 <= phase3_alpha <= 1:
+            raise ValueError("alpha must be in [0,1]")
+        root = _new_run(outdir)
+        try:
+            if mode == "real_task" and evaluator is None:
+                evaluator = make_evaluator(self.cfg, self.real_eval_params)
+            cfg = evaluator.cfg if evaluator is not None else self.cfg
+            if evaluator is not None and (evaluator.closed or evaluator.records):
+                raise ValueError("each search requires a fresh evaluator")
+            if allocation is not None:
+                imp = Importance.neutral(cfg.num_layers)
+            elif self.importance_json is not None:
+                imp = Importance.from_json(self.importance_json, cfg.num_layers)
+            elif evaluator is not None:
+                imp = evaluator.profile()
+            else:
+                imp = Importance.neutral(cfg.num_layers)
+            search = PhaseIIEvolution(
+                cfg,
+                imp,
+                evaluator,
+                max_lowbit_fraction=self.max_lowbit_fraction,
+                target_avg_bits=self.target_avg_bits,
+            )
+            if allocation is None:
+                evolution = search.run(**args)
+                refiner = PhaseIIIBO(search, 1.0 if phase3_alpha is None else phase3_alpha)
+                best, history = refiner.run(
+                    0 if phase3_alpha is None else iterations, regions, epsilon_ei
+                )
+            else:
+                key = freeze(allocation["q"], allocation["r"])
+                if search.space.repair(*key) != key:
+                    raise ValueError("fixed allocation is infeasible")
+                best = search.assess(key, "fixed")
+                evolution = {
+                    "pareto": [best],
+                    "hv_hist": [],
+                    "screening": [],
+                    "metric": search.metric,
+                }
+                history = []
+            config = asdict(cfg)
+            config["layer_param_bytes"] = search.mem.layer_params
+            config["lora_params_per_rank"] = search.mem.lora_params_per_rank
+            result = {
+                "mode": mode,
+                "method": "AutoQRA",
+                "config": config,
+                "prior": imp.describe(),
+                "evolution_options": args,
+                "refinement_options": {
+                    "alpha": phase3_alpha,
+                    "iterations": iterations,
+                    "regions": regions,
+                    "epsilon_ei": epsilon_ei,
                 },
-                f,
-                indent=2,
-            )
-
-        # -------- Phase III -----------------------------------------
-        best = None
-        history: list = []
-        if phase3_alpha is not None and len(pareto) >= 3:
-            bo = PhaseIIIBO(
-                enc=self.enc,
-                importance=self.imp,
-                mem_model=self.mem,
-                budget_bytes=self.cfg.budget_bytes or float("inf"),
-                I_q=self.imp.I_q,
-                I_r=self.imp.I_r,
-                k_neighbors=5,
-                epsilon_ei=1e-4,
-                max_iterations=3,
-            )
-            bo.fit(pareto, alpha=phase3_alpha)
-
-            incumbent = max(
-                pareto,
-                key=lambda p: bo.scalarize(
-                    p["phigh"], p["mem"], phase3_alpha,
-                    bo.perf_norm, bo.mem_norm,
-                ),
-            )
-            pareto_cfgs = [(p["q"], p["r"]) for p in pareto]
-
-            for t in range(bo.max_iterations):
-                q_new, r_new, max_ei, num_cand = bo.propose_multi_start(
-                    pareto_cfgs, k_neighbors=bo.k_neighbors
-                )
-                if bo.has_converged(max_ei):
-                    break
-
-                proxy = ProxyEvaluator(self.cfg, self.imp, self.mem, self.enc)
-                plow, M = proxy.evaluate(q_new, r_new, self.cfg.budget_bytes)
-                phigh = float(plow + np.random.normal(scale=0.02))
-
-                improved = bo.update(q_new, r_new, phigh, M)
-                if improved:
-                    incumbent = {
-                        "q": list(q_new),
-                        "r": list(r_new),
-                        "phigh": phigh,
-                        "mem": M,
-                    }
-                    pareto_cfgs.append((list(q_new), list(r_new)))
-                history.append(
-                    {
-                        "iteration": t + 1,
-                        "q": list(q_new),
-                        "r": list(r_new),
-                        "phigh": phigh,
-                        "mem": M,
-                        "max_ei": max_ei,
-                        "num_candidates": num_cand,
-                        "improved": improved,
-                    }
-                )
-
-            best = {
-                "q": incumbent["q"],
-                "r": incumbent["r"],
-                "phigh": incumbent["phigh"],
-                "mem": incumbent["mem"],
-                "utility": bo.best_y,
-                "alpha": phase3_alpha,
+                "max_lowbit_fraction": self.max_lowbit_fraction,
+                "target_avg_bits": self.target_avg_bits,
+                "phase2": evolution,
+                "phase3_best": best,
+                "phase3_history": history,
+                "frontier": [search.archive[k] for k in next(search.fronts())],
             }
-            with open(outdir / "phase3_selected.json", "w") as f:
-                json.dump(best, f, indent=2)
-            with open(outdir / "phase3_history.json", "w") as f:
-                json.dump(history, f, indent=2)
+            if evaluator is not None:
+                from .verify import verify_result
 
-        return {"phase2": result_p2, "phase3_best": best, "phase3_history": history}
+                result.update(
+                    evaluation=evaluator.describe(),
+                    observations=evaluator.records,
+                    test=evaluator.test_selected(freeze(best["q"], best["r"])),
+                )
+                verify_result(result)
+            else:
+                result["observations"] = list(search.archive.values())
+            _save(root, "phase2_pareto.json", evolution)
+            _save(root, "result.json", result)
+            return result
+        finally:
+            (root / "running").unlink(missing_ok=True)

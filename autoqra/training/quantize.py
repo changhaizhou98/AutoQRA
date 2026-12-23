@@ -1,93 +1,112 @@
-"""HQQ (Hessian-aware Quantization) helpers with per-layer or per-module bits."""
+"""Quantize frozen projections. Dense reconstruction keeps the reference path portable."""
 
 from __future__ import annotations
 
-from typing import List
+from dataclasses import dataclass, replace
 
 import torch
-from transformers import AutoModelForCausalLM
+from torch import nn
 
-PRESETS = {
-    "qwen2.5-3b": "Qwen/Qwen2.5-3B",
-    "qwen3-4b": "Qwen/Qwen3-4B",
-    "qwen2.5-7b": "Qwen/Qwen2.5-7B",
-    "qwen2.5-14b": "Qwen/Qwen2.5-14B",
-    "llama3.1-8b": "meta-llama/Llama-3.1-8B",
-    "llama3.2-3b": "meta-llama/Llama-3.2-3B",
-    "qwen3-1.7b": "Qwen/Qwen3-1.7B",
-    "qwen3-8b": "Qwen/Qwen3-8B",
-}
-
-TARGET_MODULES = [
-    "q_proj", "k_proj", "v_proj", "o_proj",
-    "gate_proj", "up_proj", "down_proj",
-]
+from ..core.config import PROJECTIONS
 
 
-def _module_parent(layer, module_name: str):
-    """Return the parent container holding ``module_name`` inside a layer."""
-    attention_modules = {"q_proj", "k_proj", "v_proj", "o_proj"}
-    return layer.self_attn if module_name in attention_modules else layer.mlp
+@dataclass(frozen=True)
+class Target:
+    layer: int
+    path: str
+    owner: nn.Module
+    name: str
+    linear: nn.Linear
+
+    def install(self, module):
+        setattr(self.owner, self.name, module)
 
 
-def quantize_with_hqq(model_id: str, q_array: List[int]):
-    """Quantize a HuggingFace model with HQQ at a per-layer or per-module granularity.
-
-    The ``q_array`` argument is interpreted by length:
-
-      * ``len(q_array) == num_layers``               → per-layer bits
-      * ``len(q_array) == num_layers × num_modules`` → per-module bits
-
-    Layers with bits ≥ 8 are left in FP16 (no quantization).
-    """
-    from hqq.core.quantize import BaseQuantizeConfig, HQQLinear
-
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        torch_dtype=torch.float16,
-        device_map="auto",
-        trust_remote_code=True,
-    )
-
+def inspect_blocks(model, cfg):
     layers = model.model.layers
-    num_layers = len(layers)
-    num_modules = len(TARGET_MODULES)
+    if len(layers) != cfg.num_layers:
+        raise ValueError("num_layers and decoder depth disagree")
+    targets, weight_counts, rank_counts = [], [], []
+    seen = set()
+    for idx, block in enumerate(layers):
+        weights = per_rank = 0
+        for path in PROJECTIONS:
+            parent, name = path.rsplit(".", 1)
+            owner = block.get_submodule(parent)
+            linear = getattr(owner, name)
+            if not isinstance(linear, nn.Linear) or id(linear.weight) in seen:
+                raise ValueError("expected distinct dense decoder projections")
+            seen.add(id(linear.weight))
+            if linear.in_features % cfg.group_size:
+                raise ValueError(f"group_size must divide the input width of {path}")
+            if max(cfg.R) > min(linear.weight.shape):
+                raise ValueError(f"LoRA rank exceeds a dimension of {path}")
+            weights += linear.weight.numel()
+            per_rank += sum(linear.weight.shape)
+            targets.append(Target(idx, path, owner, name, linear))
+        weight_counts.append(weights)
+        rank_counts.append(per_rank)
+    return targets, replace(cfg, layer_param_bytes=weight_counts, lora_params_per_rank=rank_counts)
 
-    if len(q_array) == num_layers:
-        for layer_idx, bits in enumerate(q_array):
-            if bits >= 8:
-                continue
-            layer = layers[layer_idx]
-            qcfg = BaseQuantizeConfig(nbits=bits, group_size=128)
-            for module_name in TARGET_MODULES:
-                parent = _module_parent(layer, module_name)
-                linear = getattr(parent, module_name)
-                setattr(
-                    parent,
-                    module_name,
-                    HQQLinear(linear, qcfg, compute_dtype=torch.float16),
-                )
 
-    elif len(q_array) == num_layers * num_modules:
-        for layer_idx in range(num_layers):
-            layer = layers[layer_idx]
-            for m_idx, module_name in enumerate(TARGET_MODULES):
-                bits = q_array[layer_idx * num_modules + m_idx]
-                if bits >= 8:
-                    continue
-                parent = _module_parent(layer, module_name)
-                linear = getattr(parent, module_name)
-                qcfg = BaseQuantizeConfig(nbits=bits, group_size=128)
-                setattr(
-                    parent,
-                    module_name,
-                    HQQLinear(linear, qcfg, compute_dtype=torch.float16),
-                )
+@torch.no_grad()
+def quantize(weight, bits, group_size, backend):
+    """Return codes and metadata. Use 16 as a full-precision reference."""
+    if backend not in ("hqq", "rtn") or bits not in (2, 3, 4, 5, 6, 8, 16):
+        raise ValueError("use hqq or rtn with 2, 3, 4, 5, 6, 8, or 16 bits")
+    if bits == 16:
+        return weight.detach(), None
+    if weight.shape[-1] % group_size:
+        raise ValueError("group_size must divide the input dimension")
+    if backend == "hqq":
+        from hqq.core.quantize import Quantizer
 
-    else:
-        raise ValueError(
-            f"q_array length {len(q_array)} incompatible with "
-            f"num_layers={num_layers} and num_modules={num_modules}."
+        if (weight.numel() // group_size) % {2: 4, 4: 2}.get(bits, 1):
+            raise ValueError("group count is incompatible with HQQ packing")
+        codes, meta = Quantizer.quantize(
+            weight.detach(),
+            nbits=bits,
+            group_size=group_size,
+            axis=1,
+            optimize=True,
+            bitpack=True,
+            device=str(weight.device),
+            compute_dtype=weight.dtype,
         )
+        meta["compute_dtype"] = torch.float32
+        return codes, meta
+    x = weight.float().reshape(-1, group_size)
+    low, high = torch.aminmax(x, dim=1, keepdim=True)
+    levels = 2**bits - 1
+    scale = (high - low) / levels
+    scale = torch.where(scale == 0, torch.ones_like(scale), scale)
+    codes = ((x - low) / scale).round_().clamp_(0, levels).to(torch.uint8)
+    return codes, {"offset": low, "scale": scale, "shape": weight.shape}
 
-    return model
+
+@torch.no_grad()
+def reconstruct(codes, meta, dtype):
+    if meta is None:
+        return codes
+    if "offset" in meta:
+        out = (codes.float() * meta["scale"] + meta["offset"]).view(meta["shape"])
+    else:
+        from hqq.core.quantize import Quantizer
+
+        out = Quantizer.dequantize(codes, meta)
+    return out.to(dtype)
+
+
+class Weights:
+    """Only frozen quantization results are reusable across allocations in one run."""
+
+    def __init__(self, group_size, backend):
+        self.group_size, self.backend = group_size, backend
+        self.codes = {}
+
+    def get(self, target, bits):
+        k = (target.layer, target.path, bits)
+        w = target.linear.weight
+        if k not in self.codes:
+            self.codes[k] = quantize(w, bits, self.group_size, self.backend)
+        return reconstruct(*self.codes[k], w.dtype)
