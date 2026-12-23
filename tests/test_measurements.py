@@ -229,12 +229,17 @@ def test_real_cli_jsonl_runs_without_a_network(assets, tmp_path):
         path = tmp_path / (split + ".jsonl")
         path.write_text("".join(json.dumps(row) + "\n" for row in getattr(inputs, split)))
         args.extend([f"--{split}_file", str(path)])
+    previous = torch.get_num_threads()
+    args.extend(["--cpu_threads", "2"])
     main(args + ["--outdir", str(tmp_path / "full")])
+    assert torch.get_num_threads() == previous
     path = tmp_path / "full" / "result.json"
     original = json.loads(path.read_text())
     main(args + ["--allocation", str(path), "--outdir", str(tmp_path / "fixed")])
     replay = json.loads((tmp_path / "fixed" / "result.json").read_text())
     assert len(replay["observations"]) == 1 and replay["phase3_best"]["stage"] == "fixed"
+    assert torch.get_num_threads() == previous
+    assert replay["evaluation"]["cpu_threads"] == original["evaluation"]["cpu_threads"] == 2
     assert replay["test"] == original["test"]
     assert verify_result(replay) == 1
     original["phase3_best"]["phigh"] += 0.01

@@ -53,6 +53,9 @@ def build_parser():
     real("--quantizer", choices=["rtn", "hqq"], default="rtn")
     real("--scorer", choices=["native", "lm_eval"], default="native")
     real("--device", default="auto")
+    real(
+        "--cpu_threads", type=int, help="PyTorch intra-op thread count for repeatable CPU settings"
+    )
     real("--max_length", type=int, default=512)
     real("--offline", action="store_true")
     return parser
@@ -61,6 +64,21 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     a = parser.parse_args(argv)
+    if a.cpu_threads is None:
+        return _run(a, parser)
+    if a.cpu_threads < 1 or a.lf_eval_mode != "real_task":
+        parser.error("--cpu_threads needs real_task and a positive thread count")
+    import torch
+
+    previous = torch.get_num_threads()
+    try:
+        torch.set_num_threads(a.cpu_threads)
+        return _run(a, parser)
+    finally:
+        torch.set_num_threads(previous)
+
+
+def _run(a, parser):
     logging.basicConfig(format="%(message)s")
     logging.getLogger("autoqra").setLevel(logging.INFO)
     preset = PRESETS[a.preset]

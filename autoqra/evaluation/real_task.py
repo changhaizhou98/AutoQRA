@@ -80,6 +80,8 @@ class RealTaskEvaluator:
     def describe(self):
         from importlib.metadata import version
 
+        import torch
+
         deps = ["torch", "transformers"]
         if self.weights.backend == "hqq":
             deps.append("hqq")
@@ -91,6 +93,8 @@ class RealTaskEvaluator:
             "revision": getattr(self.model.config, "_commit_hash", None),
             "device": str(self.model.device),
             "dtype": str(self.model.dtype),
+            "cpu_threads": torch.get_num_threads(),
+            "matmul_precision": torch.get_float32_matmul_precision(),
             "quantizer": self.weights.backend,
             "scorer": self.score.backend,
             "metric": "choice_accuracy",

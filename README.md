@@ -14,7 +14,7 @@ Use Python 3.10 or newer and a compatible PyTorch installation. A first run down
 git clone https://github.com/changhaizhou98/AutoQRA.git
 cd AutoQRA
 python -m pip install -e ".[real,test]"
-bash scripts/run_search_real_task.sh --device cpu --outdir results/first
+bash scripts/run_search_real_task.sh --device cpu --cpu_threads 4 --outdir results/first
 python -m autoqra.verify results/first/result.json
 python -m pytest -q
 ```
@@ -24,17 +24,17 @@ The shell script selects HQQ weight quantization and the lm-eval harness. Its sm
 For a faster reference path with groupwise round-to-nearest quantization and a native PyTorch scorer, run the module directly.
 
 ```bash
-python -m autoqra --lf_eval_mode real_task --preset qwen2.5-0.5b \
+python -m autoqra --lf_eval_mode real_task --device cpu --cpu_threads 4 --preset qwen2.5-0.5b \
   --quantizer rtn --scorer native --budget_bytes 225000000 \
   --bits 2 3 4 8 --ranks 4 8 16 --steps 1 2 \
   --phase2_pop 3 --phase2_promote 2 --phase3_iterations 2 \
   --outdir results/search
 ```
 
-To train the selected allocation again, supply the same model, inputs, training settings, seed and quantizer. `--allocation` reads only the bit widths and ranks. It never imports a score or weights from a prior search.
+To train the selected allocation again, supply the same model, inputs, training settings, seed and quantizer. `--allocation` reads only the bit widths and ranks. It never imports a score or weights from a prior search. Keep hardware, library versions, thread counts and matmul precision fixed when checking adapter fingerprints. Different reduction orders can change the weights even with the same seed. The run records the PyTorch thread count and matmul precision under `evaluation`.
 
 ```bash
-python -m autoqra --lf_eval_mode real_task --preset qwen2.5-0.5b \
+python -m autoqra --lf_eval_mode real_task --device cpu --cpu_threads 4 --preset qwen2.5-0.5b \
   --quantizer rtn --scorer native --budget_bytes 225000000 \
   --bits 2 3 4 8 --ranks 4 8 16 --steps 1 2 \
   --allocation results/search/result.json --outdir results/replay
