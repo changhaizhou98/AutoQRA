@@ -18,6 +18,32 @@ def _require(condition, message):
 
 
 def verify_split(split, expected_total):
+    if "token_nll" in split:
+        items = split["items"]
+        ids = [row["id"] for row in items]
+        _require(
+            len(ids) == len(set(ids)) == expected_total == split["total"] > 0,
+            "missing or duplicate items",
+        )
+        _require(
+            all(
+                type(r["tokens"]) is int
+                and r["tokens"] > 0
+                and math.isfinite(r["nll"])
+                and r["nll"] >= 0
+                for r in items
+            ),
+            "invalid text loss",
+        )
+        count = sum(r["tokens"] for r in items)
+        _require(
+            split["tokens"] == count
+            and math.isclose(
+                split["token_nll"], sum(r["nll"] for r in items) / count, abs_tol=1e-10
+            ),
+            "incorrect token NLL",
+        )
+        return [(r["id"], r["tokens"]) for r in items]
     ids = []
     hits = 0
     nll = 0.0
@@ -49,6 +75,8 @@ def verify_result(result):
     """Check denominators, promotions, provenance of selected scores and holdout isolation."""
     _require(result["method"] == "AutoQRA", "this output belongs to another method")
     _require(result["mode"] == "real_task", "only real_task produces measurements")
+    from .evaluation.likelihood import objective
+
     meta = result["evaluation"]
     steps = meta["steps"]
     mem = MemoryModel(AutoQRAConfig(**result["config"]))
@@ -59,7 +87,7 @@ def verify_result(result):
         key = freeze(row["q"], row["r"])
         size = mem.total_memory_bytes(*key)
         _require(
-            row["mem"] == size and (mem.cfg.budget_bytes is None or size <= mem.cfg.budget_bytes),
+            row["mem"] == size and mem.feasible(*key),
             "inconsistent memory or infeasible allocation",
         )
         step = row["steps"]
@@ -85,7 +113,7 @@ def verify_result(result):
         _require(validation == labels, "validation examples changed during selection")
         high = step == steps[-1]
         _require(
-            row["phigh" if high else "plow"] == row["validation"]["accuracy"]
+            row["phigh" if high else "plow"] == objective(row["validation"], meta["metric"])
             and ("plow" if high else "phigh") not in row,
             "incorrect score source",
         )
@@ -107,9 +135,24 @@ def verify_result(result):
             ),
             "reported point lacks a matching final-step measurement",
         )
+    if "test" not in meta["data"]:
+        _require("test" not in result, "unexpected test result")
+        return len(measured)
     test = result["test"]
+    if meta.get("final_steps"):
+        final = result["final_training"]
+        _require(
+            freeze(final["q"], final["r"]) == freeze(winner["q"], winner["r"])
+            and final["from_steps"] == 0
+            and final["split"] == "train"
+            and final["steps"] == len(final["train_losses"]) == meta["final_steps"]
+            and all(math.isfinite(x) and x >= 0 for x in final["train_losses"]),
+            "incorrect final training history",
+        )
+    else:
+        final = winner
     _require(
-        winner["adapter_sha256"] == test["adapter_sha256"], "wrong checkpoint on held-out split"
+        final["adapter_sha256"] == test["adapter_sha256"], "wrong checkpoint on held-out split"
     )
     held_out = verify_split(test, meta["data"]["test"]["count"])
     _require(
@@ -124,7 +167,9 @@ def main():
     parser.add_argument("result", type=Path)
     result = json.loads(parser.parse_args().result.read_text())
     count = verify_result(result)
-    print(f"Verified {count} final-step allocations and one held-out evaluation.")
+    print(
+        f"Verified {count} final-step allocations and {int('test' in result)} held-out evaluations."
+    )
 
 
 if __name__ == "__main__":

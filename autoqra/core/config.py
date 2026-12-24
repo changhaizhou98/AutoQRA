@@ -62,12 +62,17 @@ class AutoQRAConfig:
     budget_bytes: float | None = None
     base_model_id: str | None = None
     group_size: int = 128
+    max_avg_bits: float | None = None
 
     def __post_init__(self):
         if self.num_layers <= 0 or self.group_size <= 0 or self.lora_precision_bits <= 0:
             raise ValueError("layers, group size and adapter precision must be positive")
         enc = ConfigEncoding(self.Q, self.R)
         self.Q, self.R = enc.Q, enc.R
+        if self.max_avg_bits is not None and (
+            not isfinite(self.max_avg_bits) or self.max_avg_bits < min(self.Q)
+        ):
+            raise ValueError("max_avg_bits cannot be below the smallest precision")
         if self.budget_bytes is not None and (
             not isfinite(self.budget_bytes) or self.budget_bytes <= 0
         ):

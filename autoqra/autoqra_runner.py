@@ -11,8 +11,8 @@ from .core.config import PRESETS
 from .core.importance import Importance
 from .evaluation.real_task import RealTaskEvaluator, load_backbone
 from .search.neighbors import freeze
-from .search.phase2_evolution import PhaseIIEvolution
-from .search.phase3_bo import PhaseIIIBO
+from .search.phase2_evolution import PhaseIEvolution
+from .search.phase3_bo import PhaseIIBO
 from .training.data import local_inputs, public_inputs
 
 
@@ -41,12 +41,15 @@ def make_evaluator(cfg, options):
         raise ValueError(f"unknown model preset {preset}")
     offline = options.pop("offline", False)
     paths = [options.pop(k, None) for k in ("train_file", "validation_file", "test_file")]
+    calibration = options.pop("calibration_file", None)
     dataset = options.pop("dataset", "mmlu")
     sizes = [options.pop(k, None) for k in ("train_size", "validation_size", "test_size")]
-    if any(paths):
-        if not all(paths) or any(v is not None for v in sizes) or dataset != "mmlu":
-            raise ValueError("provide three JSONL files without public dataset options")
-        data = local_inputs(*paths)
+    if any(paths) or calibration:
+        if not all(paths[:2]) or any(v is not None for v in sizes) or dataset != "mmlu":
+            raise ValueError(
+                "provide training and validation JSONL files without public dataset options"
+            )
+        data = local_inputs(*paths, calibration=calibration)
     else:
         data = public_inputs(dataset, *(4 if n is None else n for n in sizes), offline=offline)
     model, tokenizer = load_backbone(
@@ -83,14 +86,66 @@ class AutoQRA:
         phase2_kwargs=None,
         phase3_alpha=None,
         *,
-        iterations=1,
-        regions=3,
-        epsilon_ei=1e-6,
+        recipe="custom",
+        iterations=None,
+        regions=None,
+        epsilon_ei=None,
+        search_seed=None,
+        region_options=None,
+        pairs_from=(),
+        save_pairs=False,
+        pair_count=None,
+        min_pairs=None,
         evaluator=None,
         allocation=None,
     ):
+        if recipe not in ("custom", "method", "smoke"):
+            raise ValueError("unknown search recipe")
+        method = recipe == "method"
         args = dict(phase2_kwargs or {})
-        mode = args.pop("lf_eval_mode", "real_task" if evaluator is not None else "proxy")
+        mode = args.pop(
+            "lf_eval_mode",
+            "real_task" if method or evaluator is not None or self.real_eval_params else "proxy",
+        )
+        options = dict(self.real_eval_params or {})
+        if method:
+            if mode != "real_task":
+                raise ValueError("method search requires measured evaluations")
+            if evaluator is None and (
+                not options.get("train_file")
+                or not options.get("validation_file")
+                or not options.get("steps")
+            ):
+                raise ValueError("supply local training and validation data and explicit --steps")
+            if self.cfg.budget_bytes is None:
+                raise ValueError("set --budget_bytes for the method's hard memory constraint")
+            options.setdefault("quantizer", "hqq")
+            options.setdefault("shuffle", True)
+            args = {
+                "pop_size": 12,
+                "low_trials": 25,
+                "generations": 10,
+                "promote_k": 3,
+                "eta": 3,
+                **args,
+            }
+            options.setdefault("profile_steps", 4)
+            if phase3_alpha is None:
+                phase3_alpha = 0.6
+        if iterations is None:
+            iterations = 3 if method else 1
+        if regions is None:
+            regions = 3
+        if epsilon_ei is None:
+            epsilon_ei = 1e-6
+        region_options = dict(region_options or {})
+        if pair_count is not None and save_pairs:
+            raise ValueError("collection already writes paired data")
+        if (pairs_from or pair_count is not None or save_pairs) and (
+            mode != "real_task" or allocation is not None
+        ):
+            raise ValueError("paired training data require real search evaluations")
+
         if mode not in ("proxy", "real_task") or (mode == "proxy" and evaluator is not None):
             raise ValueError("expected an explicit proxy or real_task run")
         if allocation is not None and mode != "real_task":
@@ -100,7 +155,7 @@ class AutoQRA:
         root = _new_run(outdir)
         try:
             if mode == "real_task" and evaluator is None:
-                evaluator = make_evaluator(self.cfg, self.real_eval_params)
+                evaluator = make_evaluator(self.cfg, options)
             cfg = evaluator.cfg if evaluator is not None else self.cfg
             if evaluator is not None and (evaluator.closed or evaluator.records):
                 raise ValueError("each search requires a fresh evaluator")
@@ -108,22 +163,36 @@ class AutoQRA:
                 imp = Importance.neutral(cfg.num_layers)
             elif self.importance_json is not None:
                 imp = Importance.from_json(self.importance_json, cfg.num_layers)
+                if method and not imp.rank_measured:
+                    raise ValueError("supply both bit and rank priors")
             elif evaluator is not None:
                 imp = evaluator.profile()
             else:
                 imp = Importance.neutral(cfg.num_layers)
-            search = PhaseIIEvolution(
+            search = PhaseIEvolution(
                 cfg,
                 imp,
                 evaluator,
                 max_lowbit_fraction=self.max_lowbit_fraction,
                 target_avg_bits=self.target_avg_bits,
+                search_seed=search_seed,
+                min_pairs=min_pairs,
             )
+            known = set()
+            if pairs_from or pair_count is not None or save_pairs:
+                from .search.pairs import collect_pairs, protocol, read_pairs
+
+                header = protocol(evaluator)
+                search.pairs, known = read_pairs(pairs_from, header, evaluator, search.space)
+                if pair_count is not None:
+                    return collect_pairs(
+                        root / "pair_bank.jsonl", header, evaluator, search.space, pair_count, known
+                    )
             if allocation is None:
                 evolution = search.run(**args)
-                refiner = PhaseIIIBO(search, 1.0 if phase3_alpha is None else phase3_alpha)
+                refiner = PhaseIIBO(search, 1.0 if phase3_alpha is None else phase3_alpha)
                 best, history = refiner.run(
-                    0 if phase3_alpha is None else iterations, regions, epsilon_ei
+                    0 if phase3_alpha is None else iterations, regions, epsilon_ei, **region_options
                 )
             else:
                 key = freeze(allocation["q"], allocation["r"])
@@ -142,6 +211,8 @@ class AutoQRA:
             config["lora_params_per_rank"] = search.mem.lora_params_per_rank
             result = {
                 "mode": mode,
+                "recipe": recipe,
+                "search_seed": cfg.seed if search_seed is None else search_seed,
                 "method": "AutoQRA",
                 "config": config,
                 "prior": imp.describe(),
@@ -151,9 +222,12 @@ class AutoQRA:
                     "iterations": iterations,
                     "regions": regions,
                     "epsilon_ei": epsilon_ei,
+                    **region_options,
                 },
                 "max_lowbit_fraction": self.max_lowbit_fraction,
                 "target_avg_bits": self.target_avg_bits,
+                "min_pairs": search.min_pairs,
+                "imported_pairs": len(known),
                 "phase2": evolution,
                 "phase3_best": best,
                 "phase3_history": history,
@@ -165,9 +239,18 @@ class AutoQRA:
                 result.update(
                     evaluation=evaluator.describe(),
                     observations=evaluator.records,
-                    test=evaluator.test_selected(freeze(best["q"], best["r"])),
                 )
+                if evaluator.inputs.test is not None:
+                    result["test"] = evaluator.test_selected(freeze(best["q"], best["r"]))
+                    if evaluator.final_training is not None:
+                        result["final_training"] = evaluator.final_training
                 verify_result(result)
+                if save_pairs:
+                    from .search.pairs import write_promoted
+
+                    result["exported_pairs"] = write_promoted(
+                        root / "pair_bank.jsonl", header, evaluator, search.space, known
+                    )
             else:
                 result["observations"] = list(search.archive.values())
             _save(root, "phase2_pareto.json", evolution)

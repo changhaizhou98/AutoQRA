@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from ..training.data import encode_pair
+from ..training.data import encode_example, encode_pair
 
 
 def logits(model, sequence, count):
@@ -56,6 +56,14 @@ def summarize(rows, values):
     }
 
 
+def objective(metrics, metric):
+    if metric == "choice_accuracy":
+        return metrics["accuracy"]
+    if metric == "negative_nll":
+        return -metrics["token_nll"] if "token_nll" in metrics else -metrics["mean_answer_nll"]
+    raise ValueError("unknown validation metric")
+
+
 class ChoiceScorer:
     def __init__(self, model, tokenizer, max_length, backend):
         self.model, self.tokenizer, self.max_length = model, tokenizer, max_length
@@ -76,9 +84,30 @@ class ChoiceScorer:
         elif backend != "native":
             raise ValueError("expected native or lm_eval scoring")
 
+    def _text(self, rows):
+        if self.backend != "native":
+            raise ValueError("use native scoring with text or completion evaluation data")
+        items = []
+        for row in rows:
+            sample = encode_example(self.tokenizer, row, self.max_length)
+            count = len(sample[1])
+            nll = float(training_loss(self.model, sample)) * count
+            if not math.isfinite(nll) or nll < 0:
+                raise ValueError("nonfinite or negative token loss")
+            items.append({"id": row["id"], "tokens": count, "nll": nll})
+        tokens = sum(r["tokens"] for r in items)
+        return {
+            "items": items,
+            "total": len(items),
+            "tokens": tokens,
+            "token_nll": sum(r["nll"] for r in items) / tokens,
+        }
+
     @torch.inference_mode()
     def __call__(self, rows):
         self.model.eval()
+        if "choices" not in rows[0]:
+            return self._text(rows)
         values = []
         for row in rows:
             pairs = [

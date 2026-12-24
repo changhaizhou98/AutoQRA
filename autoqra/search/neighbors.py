@@ -28,14 +28,34 @@ def generate_k_nearest_atomic_neighbors(q, r, enc, k=5):
     return [(list(a), list(b)) for a, b in islice(adjacent(freeze(q, r), enc), k)]
 
 
-def neighborhood(center, enc, radius, rng):
-    """All one-edit moves and a sample of paths for larger radii."""
-    first = list(adjacent(center, enc))
-    yield from first
-    if radius > 1 and first:
-        for move in first:
-            node = move
-            for _ in range(radius - 1):
-                node = rng.choice(list(adjacent(node, enc)))
-                if node != center:
-                    yield node
+def neighborhood(center, radius, space, gamma, samples):
+    """Enumerate small atomic balls. Subsample larger balls before repair."""
+    seen = {center}
+    frontier = {center}
+    for _ in range(radius):
+        following = set()
+        for node in sorted(frontier):
+            for move in adjacent(node, space.enc):
+                if move in seen:
+                    continue
+                seen.add(move)
+                following.add(move)
+                if len(seen) > samples + 1:
+                    break
+            if len(seen) > samples + 1:
+                break
+        if len(seen) > samples + 1:
+            break
+        frontier = following
+    if len(seen) <= samples + 1:
+        return sorted(seen - {center})
+    pool = {}
+    for _ in range(samples * 10):
+        raw = center
+        for _ in range(space.rng.randint(1, radius)):
+            raw, _ = space.move(raw, gamma)
+        if raw != center:
+            pool[raw] = None
+        if len(pool) == samples:
+            break
+    return list(pool)

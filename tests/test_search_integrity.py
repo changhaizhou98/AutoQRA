@@ -101,3 +101,79 @@ def test_bad_real_parameters_do_not_fall_back_to_proxy(tmp_path):
     with pytest.raises(ValueError, match="preset"):
         run.run(tmp_path / "failed", {"lf_eval_mode": "real_task"})
     assert not list((tmp_path / "failed").iterdir())
+
+
+def test_greedy_fill_and_compensation_use_real_byte_deltas():
+    import random
+
+    from autoqra import ConfigEncoding, MemoryModel
+    from autoqra.search.neighbors import adjacent
+    from autoqra.search.operators import Space
+
+    cfg = AutoQRAConfig(
+        3,
+        [2, 4, 8],
+        [2, 4, 8],
+        layer_param_bytes=[1024] * 3,
+        lora_params_per_rank=[64] * 3,
+        budget_bytes=3000,
+        max_avg_bits=4,
+    )
+    mem = MemoryModel(cfg)
+    imp = Importance([3, 2, 1], [1, 2, 3])
+    space = Space(ConfigEncoding(cfg.Q, cfg.R), imp, mem, random.Random(4))
+    key = space.warm_start()
+    assert space.feasible(key) and key != space.base
+    assert list(key[0]) == sorted(key[0], reverse=True)
+    assert list(key[1]) == sorted(key[1])
+    size = mem.total_memory_bytes(*key)
+    for other in adjacent(key, space.enc):
+        if mem.total_memory_bytes(*other) > size:
+            assert not space.feasible(other)
+    over = ((4, 4, 4), (4, 4, 4))
+    corrected = space.repair(*over, protect=(0, 2))
+    assert corrected[0][2] == 4 and space.feasible(corrected)
+    assert space.repair(*corrected) == corrected
+
+
+def test_constraint_violation_precedes_performance():
+    from autoqra.core.pareto import non_dominated_sort_constrained
+
+    assert non_dominated_sort_constrained(
+        [(10, 10), (2, 2), (0, 0)], [True, False, False], [0, 2, 3]
+    ) == [[0], [1], [2]]
+
+
+def test_trust_region_requires_global_improvement(monkeypatch):
+    from autoqra import PhaseIEvolution, PhaseIIBO
+
+    cfg = AutoQRAConfig(1, [2, 4, 8], [2])
+    search = PhaseIEvolution(cfg, Importance.neutral(1))
+
+    def key(q):
+        return ((q,), (2,))
+
+    def report(q, score):
+        return {
+            "q": [q],
+            "r": [2],
+            "mem": search.mem.total_memory_bytes(*key(q)),
+            "proxy_score": score,
+        }
+
+    search.archive = {key(2): report(2, 0.9), key(8): report(8, 0.1)}
+    bo = PhaseIIBO(search, alpha=1.0)
+    regions = bo._regions(2, 2, 2)
+    monkeypatch.setattr(bo, "_regions", lambda *_: regions)
+    monkeypatch.setattr(bo, "_pool", lambda *_: {key(4): 1})
+
+    def measured(candidate, stage):
+        search.archive[candidate] = report(4, 0.5)
+        return search.archive[candidate]
+
+    monkeypatch.setattr(search, "assess", measured)
+    best, history = bo.run(iterations=1, epsilon_ei=0, radius=2)
+    assert best["q"] == [2] and not history[0]["improved"]
+    assert [(r.center, r.radius, r.trials) for r in regions] == [(key(2), 2, 0), (key(8), 1, 1)]
+    regions[1].update(key(4), True, 2.0, 0.5, 1, 4)
+    assert regions[1].center == key(4) and regions[1].radius == 2

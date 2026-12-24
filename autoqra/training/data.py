@@ -1,4 +1,4 @@
-"""Small public input slices or user-supplied JSONL. No benchmark outputs."""
+"""JSONL calibration, training and evaluation data, plus small public test fixtures."""
 
 from __future__ import annotations
 
@@ -15,13 +15,16 @@ GSM8K = "740312add88f781978c0658806c59bc2815b9866"
 class Inputs:
     train: list[dict]
     validation: list[dict]
-    test: list[dict]
+    test: list[dict] | None
     source: dict
+    calibration: list[dict] | None = None
 
     def __post_init__(self):
-        prompts, identifiers = set(), set()
-        for split in ("train", "validation", "test"):
+        prompts, identifiers = {}, set()
+        for split in ("train", "calibration", "validation", "test"):
             rows = getattr(self, split)
+            if rows is None and split in ("test", "calibration"):
+                continue
             if not rows:
                 raise ValueError(f"empty {split} split")
             for row in rows:
@@ -31,21 +34,33 @@ class Inputs:
                 if not isinstance(key, str) or not key.strip() or key in identifiers:
                     raise ValueError("expected unique string IDs across splits")
                 identifiers.add(key)
-                prompt = row.get("prompt")
-                if not isinstance(prompt, str) or not prompt.strip() or prompt != prompt.rstrip():
-                    raise ValueError("use a nonempty prompt without trailing whitespace")
+                raw = "text" in row
+                prompt = row.get("text" if raw else "prompt")
+                if (
+                    not isinstance(prompt, str)
+                    or not prompt.strip()
+                    or (not raw and prompt != prompt.rstrip())
+                ):
+                    raise ValueError("use nonempty text or a prompt without trailing whitespace")
                 canonical = " ".join(prompt.casefold().split())
-                if canonical in prompts:
+                if canonical in prompts and (
+                    prompts[canonical] != split or split in ("validation", "test")
+                ):
                     raise ValueError("duplicate prompt within or across splits")
-                prompts.add(canonical)
+                prompts[canonical] = split
+                if raw:
+                    if any(k in row for k in ("answer", "prompt", "choices")):
+                        raise ValueError("use text alone for causal language modeling")
+                    continue
                 target = row.get("answer")
-                if split == "train":
+                if "choices" not in row:
                     if not isinstance(target, str) or not target.strip():
-                        raise ValueError("expected a text completion for SFT")
+                        raise ValueError("expected a text completion")
                 else:
-                    choices = row.get("choices")
+                    choices = row["choices"]
                     if (
-                        not isinstance(choices, list)
+                        split in ("calibration", "train")
+                        or not isinstance(choices, list)
                         or len(choices) < 2
                         or not all(isinstance(c, str) and c.strip() for c in choices)
                         or len(set(choices)) != len(choices)
@@ -55,6 +70,8 @@ class Inputs:
                         raise ValueError(
                             "expected distinct choices and a zero-based integer answer"
                         )
+            if len({"choices" in row for row in rows}) != 1:
+                raise ValueError("do not mix choices and free text within an evaluation split")
 
     def describe(self):
         def describe_split(rows):
@@ -63,19 +80,56 @@ class Inputs:
 
         return {
             "source": self.source,
-            **{s: describe_split(getattr(self, s)) for s in ("train", "validation", "test")},
+            **{
+                s: describe_split(getattr(self, s))
+                for s in ("train", "validation", "test", "calibration")
+                if getattr(self, s) is not None
+            },
         }
 
 
-def local_inputs(train, validation, test):
-    def read(path):
-        return [
-            json.loads(line)
-            for line in Path(path).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+def local_inputs(train, validation, test=None, calibration=None):
+    def read(path, split):
+        if path is None:
+            return None
+        rows = []
+        with Path(path).open(encoding="utf-8") as f:
+            for i, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise TypeError(f"expected objects in {split}")
+                row.setdefault("id", f"{split}-{i}")
+                if "instruction" in row and "output" in row and "prompt" not in row:
+                    prompt = row["instruction"].strip()
+                    extra = (row.get("input") or "").strip()
+                    if extra:
+                        prompt += "\n" + extra
+                    row = {
+                        "id": row["id"],
+                        "prompt": prompt + "\nResponse:",
+                        "answer": " " + row["output"].strip(),
+                    }
+                rows.append(row)
+        return rows
 
-    return Inputs(read(train), read(validation), read(test), {"format": "jsonl"})
+    return Inputs(
+        read(train, "train"),
+        read(validation, "validation"),
+        read(test, "test"),
+        {"format": "jsonl"},
+        read(calibration, "calibration"),
+    )
+
+
+def encode_example(tokenizer, row, max_length):
+    if "text" not in row:
+        return encode_pair(tokenizer, row["prompt"], row["answer"], max_length)
+    tokens = tokenizer.encode(row["text"], add_special_tokens=False)
+    if not 2 <= len(tokens) <= max_length:
+        raise ValueError(f"split raw text into samples of 2 to {max_length} tokens")
+    return tokens[:1], tokens[1:]
 
 
 def public_inputs(dataset="mmlu", train_size=4, validation_size=4, test_size=4, offline=False):

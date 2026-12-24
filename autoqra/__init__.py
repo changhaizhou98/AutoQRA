@@ -6,16 +6,18 @@ from .core.importance import Importance
 from .core.memory import MemoryModel
 from .evaluation.proxy import ProxyEvaluator
 from .evaluation.real_task import RealTaskEvaluator
-from .search.phase2_evolution import PhaseIIEvolution
-from .search.phase3_bo import PhaseIIIBO
+from .search.phase2_evolution import PhaseIEvolution, PhaseIIEvolution
+from .search.phase3_bo import PhaseIIBO, PhaseIIIBO
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __all__ = [
     "AutoQRA",
     "AutoQRAConfig",
     "ConfigEncoding",
     "Importance",
     "MemoryModel",
+    "PhaseIEvolution",
+    "PhaseIIBO",
     "PhaseIIEvolution",
     "PhaseIIIBO",
     "ProxyEvaluator",

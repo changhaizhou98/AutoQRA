@@ -31,3 +31,21 @@ def test_spectral_energy_uses_singular_values_of_the_mean_gradient(tokens):
     g = sum(y.T @ x for x, y in factors) / len(factors)
     expected = torch.linalg.svdvals(g)[:8].square().sum()
     np.testing.assert_allclose(spectral_energy(factors).item(), expected.item(), rtol=1e-5)
+
+
+def test_fisher_matches_independent_per_example_autograd(assets):
+    torch = pytest.importorskip("torch")
+    from autoqra import RealTaskEvaluator
+    from autoqra.evaluation.likelihood import training_loss
+    from autoqra.training.profile import fisher_residual
+
+    ev = RealTaskEvaluator(*assets, calibration_samples=2, profile_steps=1)
+    actual = fisher_residual(ev)
+    expected = np.zeros(ev.cfg.num_layers)
+    weights = [t.linear.weight.requires_grad_(True) for t in ev.targets]
+    for example in ev.calibration:
+        gradients = torch.autograd.grad(training_loss(ev.model, example), weights)
+        for target, grad in zip(ev.targets, gradients, strict=True):
+            residual = target.linear.weight.detach() - ev.weights.get(target, min(ev.cfg.Q))
+            expected[target.layer] += float((grad * residual).square().sum()) / len(ev.calibration)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5)

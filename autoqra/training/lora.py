@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -60,13 +61,17 @@ def _on_cpu(x):
 
 
 @contextmanager
-def activate(targets, weights, q, r, seed, scale, state=None):
+def activate(targets, weights, q, r, seed, scale, state=None, *, alpha=None):
     params = []
     try:
         for i, target in enumerate(targets):
             layer = target.layer
             module = Adapted(
-                weights.get(target, q[layer]), target.linear.bias, r[layer], seed + i, scale
+                weights.get(target, q[layer]),
+                target.linear.bias,
+                r[layer],
+                seed + i,
+                scale if alpha is None else alpha / r[layer],
             )
             target.install(module)
             params.extend([module.A, module.B])
@@ -80,7 +85,7 @@ def activate(targets, weights, q, r, seed, scale, state=None):
             target.install(target.linear)
 
 
-def fit(model, params, examples, steps, lr, previous, final):
+def fit(model, params, examples, steps, lr, previous, final, *, batch_size=1, shuffle_seed=None):
     """A promotion restores the exact parameters, Adam moments and example cursor."""
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
     start = 0
@@ -93,17 +98,32 @@ def fit(model, params, examples, steps, lr, previous, final):
         start = previous.steps
     # The frozen backbone stays in eval mode. Adapters have no dropout.
     model.eval()
+    if batch_size < 1 or not examples:
+        raise ValueError("empty batch or dataset")
+    batches = math.ceil(len(examples) / batch_size)
+    order = list(range(len(examples)))
     for step in range(start, steps):
+        epoch, offset = divmod(step, batches)
+        if shuffle_seed is not None and (step == start or offset == 0):
+            order = list(range(len(examples)))
+            random.Random(shuffle_seed + epoch).shuffle(order)
+        batch = [examples[i] for i in order[offset * batch_size : (offset + 1) * batch_size]]
+        tokens = sum(len(sample[1]) for sample in batch)
         optimizer.zero_grad(set_to_none=True)
-        loss = training_loss(model, examples[step % len(examples)])
-        if not torch.isfinite(loss):
-            raise FloatingPointError("nonfinite training loss")
-        loss.backward()
+        # Accumulate a token-weighted mean without padding or materializing
+        # a full batch of vocabulary logits. Keep a short last batch.
+        loss = 0.0
+        for sample in batch:
+            part = training_loss(model, sample) * (len(sample[1]) / tokens)
+            if not torch.isfinite(part):
+                raise FloatingPointError("nonfinite training loss")
+            part.backward()
+            loss += float(part.detach())
         norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
         if step == 0 and float(norm) == 0:
             raise RuntimeError("zero adapter gradient at the first update")
         optimizer.step()
-        losses.append(float(loss.detach()))
+        losses.append(loss)
     values = _on_cpu(params)
     if not all(torch.isfinite(v).all() for v in values):
         raise FloatingPointError("nonfinite trained adapter")

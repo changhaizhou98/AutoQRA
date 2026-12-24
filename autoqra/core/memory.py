@@ -31,6 +31,12 @@ class MemoryModel:
             raise ValueError("expected one bit width and rank per block")
         return sum(self.layer_memory_bytes(i, b, t) for i, (b, t) in enumerate(zip(q, r)))
 
+    def feasible(self, q, r):
+        size = self.total_memory_bytes(q, r)
+        return (self.cfg.budget_bytes is None or size <= self.cfg.budget_bytes) and (
+            self.cfg.max_avg_bits is None or sum(q) <= self.cfg.max_avg_bits * len(q)
+        )
+
     def bounds(self):
         # 16-bit entries omit metadata. Take true extrema, including small groups.
         cfg = self.cfg

@@ -1,10 +1,4 @@
-"""
-Multi-objective optimization utilities: Pareto sorting, crowding distance,
-and hypervolume for 2D minimization problems.
-
-These primitives support both the NSGA-II selection step in Phase II and
-the Pareto front extraction used to warm-start Phase III.
-"""
+"""Constrained NSGA-II and two-dimensional dominated hypervolume."""
 
 from __future__ import annotations
 
@@ -12,13 +6,14 @@ from __future__ import annotations
 def non_dominated_sort_constrained(
     points: list[tuple[float, float]],
     feasible: list[bool],
+    violations: list[float] | None = None,
 ) -> list[list[int]]:
     """Constrained NSGA-II fast non-dominated sorting for 2D minimization.
 
     Domination rules (Deb et al., 2002):
       1. A feasible solution always dominates an infeasible one.
       2. Among feasible solutions: standard Pareto dominance applies.
-      3. With matching feasibility labels the same Pareto rule applies.
+      3. Two infeasible proposals are ordered by their violation when known.
 
     Parameters
     ----------
@@ -26,6 +21,8 @@ def non_dominated_sort_constrained(
         Two-dimensional objective vectors (both objectives minimized).
     feasible : list[bool]
         Feasibility indicator for each candidate.
+    violations : list[float] | None
+        Optional amount by which each candidate exceeds the constraint.
 
     Returns
     -------
@@ -35,6 +32,8 @@ def non_dominated_sort_constrained(
     n = len(points)
     if len(feasible) != n:
         raise ValueError("one feasibility flag per point is required")
+    if violations is not None and len(violations) != n:
+        raise ValueError("one constraint violation per point is required")
     S: list[list[int]] = [[] for _ in range(n)]
     n_dom = [0] * n
     fronts: list[list[int]] = [[]]
@@ -45,6 +44,8 @@ def non_dominated_sort_constrained(
             return True
         if not p_feasible and q_feasible:
             return False
+        if not p_feasible and violations is not None:
+            return violations[p] < violations[q]
         better_or_eq = points[p][0] <= points[q][0] and points[p][1] <= points[q][1]
         strictly_better = points[p][0] < points[q][0] or points[p][1] < points[q][1]
         return better_or_eq and strictly_better
@@ -93,12 +94,12 @@ def crowding_distance(points: list[tuple[float, float]], indices: list[int]) -> 
     d = {i: 0.0 for i in indices}
     for m in range(2):
         sorted_idx = sorted(indices, key=lambda i: points[i][m])
-        d[sorted_idx[0]] = float("inf")
-        d[sorted_idx[-1]] = float("inf")
-
         vmin = points[sorted_idx[0]][m]
         vmax = points[sorted_idx[-1]][m]
-        denom = (vmax - vmin) if vmax != vmin else 1.0
+        if vmax == vmin:
+            continue
+        d[sorted_idx[0]] = d[sorted_idx[-1]] = float("inf")
+        denom = vmax - vmin
 
         for j in range(1, len(sorted_idx) - 1):
             prev_v = points[sorted_idx[j - 1]][m]
